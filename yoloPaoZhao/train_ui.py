@@ -48,6 +48,13 @@ DATA_LABELS = WORKSPACE / "datasets" / "train" / "labels"
 UPLOAD_MAP_FILE = WORKSPACE / ".yolo_config" / "uploaded_files.json"  # 幂等表："文件名|大小" -> True，表示这张已处理过
 IMG_EXTS = {'.bmp', '.jpg', '.jpeg', '.png'}
 
+# 默认 14 类模板（原项目类别，顺序即 class id）
+DEFAULT_CLASSES = [
+    '空泡', '无药', '热封不良', '泡眼不良', '头发', '异物', '剪切不良',
+    '半粒', '黑点', 'PVC异物', '药片异物', 'PVC接头', '批号异常', '药片不良',
+]
+CUSTOM_CLASSES_FILE = WORKSPACE / ".yolo_config" / "class_template.json"  # 用户自定义类别模板
+
 
 def _load_json(path):
     try:
@@ -127,6 +134,82 @@ def _seed(key, value):
     """只在首次渲染时把保存值塞进 session_state，之后由 Streamlit 自己维护"""
     if key not in st.session_state:
         st.session_state[key] = value
+
+
+# ============== data.yaml 的 nc / names 读写 ==============
+def read_yaml_classes(yaml_path):
+    """读取 data.yaml 里的类别信息，返回 (nc, names)。names 兼容行内列表和块列表两种写法。"""
+    try:
+        text = Path(yaml_path).read_text(encoding='utf-8', errors='ignore')
+    except Exception:
+        return 0, []
+
+    names = []
+    m = re.search(r'^names\s*:\s*\[(.*?)\]', text, re.M | re.S)
+    if m:
+        names = [n.strip().strip('\'"') for n in m.group(1).split(',') if n.strip()]
+    else:
+        # 块列表：names:\n  0: a\n  1: b
+        m = re.search(r'^names\s*:\s*\n((?:[ \t]+.*\n?)+)', text, re.M)
+        if m:
+            pairs = re.findall(r'^\s*(\d+)\s*:\s*(.+?)\s*$', m.group(1), re.M)
+            pairs.sort(key=lambda x: int(x[0]))
+            names = [p[1].strip().strip('\'"') for p in pairs]
+
+    m = re.search(r'^nc\s*:\s*(\d+)', text, re.M)
+    nc = int(m.group(1)) if m else len(names)
+    return nc, names
+
+
+def write_yaml_classes(yaml_path, names):
+    """把 names 写回 data.yaml，并令 nc 自动等于 len(names)，其余内容（注释/path/train/val）原样保留。"""
+    path = Path(yaml_path)
+    text = path.read_text(encoding='utf-8', errors='ignore') if path.exists() else ''
+    lines = text.splitlines()
+    names_line = f"names: {list(names)}"
+    nc_line = f"nc: {len(names)}"
+
+    out, i = [], 0
+    names_done = nc_done = False
+    while i < len(lines):
+        s = lines[i].strip()
+        if s.startswith('names:'):
+            out.append(names_line)
+            names_done = True
+            i += 1
+            # 跳过块列表形式的旧类别行
+            while i < len(lines) and lines[i].strip() and lines[i][:1] in (' ', '\t'):
+                i += 1
+            continue
+        if s.startswith('nc:'):
+            out.append(nc_line)
+            nc_done = True
+            i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+
+    if not names_done:
+        out.append(names_line)
+    if not nc_done:
+        idx = next((k for k, l in enumerate(out) if l.strip().startswith('names:')), len(out))
+        out.insert(idx, nc_line)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(out).rstrip() + "\n", encoding='utf-8')
+
+
+def load_custom_classes():
+    """读取用户保存的自定义类别模板"""
+    data = _load_json(CUSTOM_CLASSES_FILE)
+    names = data.get('names') if isinstance(data, dict) else None
+    if isinstance(names, list):
+        return [str(n).strip() for n in names if str(n).strip()]
+    return []
+
+
+def save_custom_classes(names):
+    _save_json(CUSTOM_CLASSES_FILE, {'names': list(names)})
 
 
 # ============== GPU 状态 ==============
@@ -209,20 +292,52 @@ def build_sidebar():
         if custom_data:
             data_path = custom_data
 
-        # 显示类别信息
-        try:
-            import re
-            with open(WORKSPACE / data_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-            nc_match = re.search(r'nc:\s*(\d+)', content)
-            names_match = re.search(r'names:\s*\[([^\]]+)\]', content)
-            if nc_match:
-                st.caption(f"📊 nc={nc_match.group(1)} 类")
-            if names_match:
-                names = [n.strip().strip("'\"") for n in names_match.group(1).split(',')]
-                st.caption(f"🏷️  {', '.join(names)}")
-        except Exception:
-            pass
+        # 显示类别信息，并支持在界面上直接修改 nc / names
+        yaml_abs = WORKSPACE / data_path
+        if not yaml_abs.exists() and Path(data_path).is_absolute():
+            yaml_abs = Path(data_path)
+        if yaml_abs.exists():
+            nc_cur, names_cur = read_yaml_classes(yaml_abs)
+            st.caption(f"📊 nc={nc_cur} 类")
+            if names_cur:
+                st.caption(f"🏷️  {', '.join(names_cur)}")
+
+            with st.expander("✏️ 编辑类别 (nc / names)"):
+                preset = st.selectbox(
+                    "类别模板", ["当前 data.yaml", "默认 14 类", "自定义"],
+                    key="sb_class_preset",
+                    help="默认 14 类 = 原项目类别模板；自定义 = 你自己保存的类别，可随时修改",
+                )
+                if preset == "默认 14 类":
+                    preset_names, editor_key = DEFAULT_CLASSES, "sb_names_editor_default14"
+                elif preset == "自定义":
+                    preset_names = load_custom_classes() or names_cur or DEFAULT_CLASSES
+                    editor_key = "sb_names_editor_custom"
+                else:
+                    preset_names = names_cur
+                    # 带上文件修改时间：外部改过 data.yaml 或刚保存过，编辑框跟着刷新
+                    editor_key = f"sb_names_editor_cur_{yaml_abs}_{int(yaml_abs.stat().st_mtime)}"
+
+                st.caption("每行一个类别名，顺序即 class id=0,1,2…；保存时 nc 自动等于类别数量。")
+                names_text = st.text_area("类别名称", "\n".join(preset_names), height=150, key=editor_key)
+                new_names = [n.strip() for n in re.split(r'[\n,，]', names_text) if n.strip()]
+                if preset == "当前 data.yaml" and nc_cur != len(names_cur):
+                    st.warning(f"当前 nc={nc_cur} 与 names 数量 {len(names_cur)} 不一致，训练会直接报错，请在此保存修正。")
+                st.caption(f"共 {len(new_names)} 个类别，保存后 nc = {len(new_names)}"
+                           + ("；同时存为「自定义」模板" if preset == "自定义" else ""))
+                if st.button("💾 应用并保存到 data.yaml", use_container_width=True, key="btn_save_names"):
+                    if not new_names:
+                        st.error("类别名不能为空")
+                    else:
+                        write_yaml_classes(yaml_abs, new_names)
+                        if preset == "自定义":
+                            save_custom_classes(new_names)
+                        # 类别变了，旧的标签缓存必须清掉，否则可能沿用旧类别数
+                        for cache in WORKSPACE.glob("datasets/**/*.cache"):
+                            cache.unlink()
+                        st.success(f"✅ 已保存：nc={len(new_names)}，标签缓存已清理")
+                        time.sleep(0.5)
+                        st.rerun()
 
         st.divider()
         st.header("3. 训练超参数")
@@ -656,13 +771,11 @@ def tab_import_images():
     # 一键生成 data.yaml
     st.divider()
     st.subheader("📋 生成 data.yaml")
-    col_classes, col_names = st.columns([1, 3])
-    with col_classes:
-        nc = st.number_input("类别数", 1, 100, 14, key="import_nc")
-    with col_names:
-        default_names = "空泡,无药,热封不良,泡眼不良,头发,异物,剪切不良,半粒,黑点,PVC异物,药片异物,PVC接头,批号异常,药片不良"
-        names_str = st.text_input("类别名称 (逗号分隔，顺序须与 LabelImg predefined_classes.txt 一致)", default_names, key="import_names")
-    names = [n.strip() for n in names_str.split(',') if n.strip()]
+    _, cur_names = read_yaml_classes(WORKSPACE / "datasets" / "data.yaml")
+    names_str = st.text_input("类别名称 (逗号分隔，顺序须与 LabelImg 类别顺序一致)",
+                              ','.join(cur_names), key="import_names")
+    names = [n.strip() for n in re.split(r'[,\n，]', names_str) if n.strip()]
+    st.caption(f"将写入 nc = {len(names)}（自动与类别名数量一致）")
 
     if st.button("⚡ 生成 data.yaml", use_container_width=True, key="btn_gen_yaml"):
         # 不做 train/val 划分：所有图片都在 train/images，val 也指向 train/images
